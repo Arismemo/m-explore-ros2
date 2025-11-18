@@ -38,6 +38,7 @@
 
 #include <explore/explore.h>
 
+#include <limits>
 #include <thread>
 
 inline static bool same_point(const geometry_msgs::msg::Point& one,
@@ -57,7 +58,7 @@ Explore::Explore()
   , tf_buffer_(this->get_clock())
   , tf_listener_(tf_buffer_)
   , costmap_client_(*this, &tf_buffer_)
-  , prev_distance_(0)
+  , prev_distance_(std::numeric_limits<double>::infinity())
   , last_markers_count_(0)
 {
   double timeout;
@@ -108,19 +109,11 @@ Explore::Explore()
   RCLCPP_INFO(logger_, "Connected to move_base nav2 server");
 
   if (return_to_init_) {
-    RCLCPP_INFO(logger_, "Getting initial pose of the robot");
-    geometry_msgs::msg::TransformStamped transformStamped;
-    std::string map_frame = costmap_client_.getGlobalFrameID();
-    try {
-      transformStamped = tf_buffer_.lookupTransform(
-          map_frame, robot_base_frame_, tf2::TimePointZero);
-      initial_pose_.position.x = transformStamped.transform.translation.x;
-      initial_pose_.position.y = transformStamped.transform.translation.y;
-      initial_pose_.orientation = transformStamped.transform.rotation;
-    } catch (tf2::TransformException& ex) {
-      RCLCPP_ERROR(logger_, "Couldn't find transform from %s to %s: %s",
-                   map_frame.c_str(), robot_base_frame_.c_str(), ex.what());
-      return_to_init_ = false;
+    RCLCPP_INFO(logger_, "Capturing initial pose of the robot");
+    if (!captureInitialPose()) {
+      initial_pose_timer_ = this->create_wall_timer(
+          std::chrono::milliseconds(500),
+          std::bind(&Explore::pollInitialPose, this));
     }
   }
 
@@ -274,16 +267,18 @@ void Explore::makePlan()
 
   // time out if we are not making any progress
   bool same_goal = same_point(prev_goal_, target_position);
+  bool goal_is_active = goal_active_.load(std::memory_order_relaxed);
 
   prev_goal_ = target_position;
-  if (!same_goal || prev_distance_ > frontier->min_distance) {
+  if (!same_goal || !goal_is_active || prev_distance_ > frontier->min_distance) {
     // we have different goal or we made some progress
     last_progress_ = this->now();
     prev_distance_ = frontier->min_distance;
   }
   // black list if we've made no progress for a long time
-  if ((this->now() - last_progress_ >
-      tf2::durationFromSec(progress_timeout_)) && !resuming_) {
+  if (goal_is_active &&
+      (this->now() - last_progress_ > tf2::durationFromSec(progress_timeout_)) &&
+      !resuming_) {
     frontier_blacklist_.push_back(target_position);
     RCLCPP_DEBUG(logger_, "Adding current goal to black list");
     makePlan();
@@ -296,7 +291,7 @@ void Explore::makePlan()
   }
 
   // we don't need to do anything if we still pursuing the same goal
-  if (same_goal) {
+  if (same_goal && goal_is_active) {
     return;
   }
 
@@ -315,16 +310,26 @@ void Explore::makePlan()
   // std::bind(&Explore::goal_response_callback, this, _1);
   // send_goal_options.feedback_callback =
   //   std::bind(&Explore::feedback_callback, this, _1, _2);
+  uint64_t goal_id =
+      goal_id_counter_.fetch_add(1, std::memory_order_relaxed) + 1;
+  active_goal_id_.store(goal_id, std::memory_order_relaxed);
+  goal_active_.store(true, std::memory_order_relaxed);
   send_goal_options.result_callback =
-      [this,
-       target_position](const NavigationGoalHandle::WrappedResult& result) {
-        reachedGoal(result, target_position);
+      [this, target_position, goal_id](
+          const NavigationGoalHandle::WrappedResult& result) {
+        reachedGoal(result, target_position, goal_id);
       };
   move_base_client_->async_send_goal(goal, send_goal_options);
 }
 
 void Explore::returnToInitialPose()
 {
+  if (!initial_pose_captured_) {
+    RCLCPP_WARN(logger_,
+                "Return to initial pose requested, but the initial pose has not "
+                "been recorded yet.");
+    return;
+  }
   RCLCPP_INFO(logger_, "Returning to initial pose.");
   auto goal = nav2_msgs::action::NavigateToPose::Goal();
   goal.pose.pose.position = initial_pose_.position;
@@ -335,6 +340,40 @@ void Explore::returnToInitialPose()
   auto send_goal_options =
       rclcpp_action::Client<nav2_msgs::action::NavigateToPose>::SendGoalOptions();
   move_base_client_->async_send_goal(goal, send_goal_options);
+}
+
+bool Explore::captureInitialPose()
+{
+  std::string map_frame = costmap_client_.getGlobalFrameID();
+  try {
+    geometry_msgs::msg::TransformStamped transformStamped =
+        tf_buffer_.lookupTransform(map_frame, robot_base_frame_,
+                                   tf2::TimePointZero);
+    initial_pose_.position.x = transformStamped.transform.translation.x;
+    initial_pose_.position.y = transformStamped.transform.translation.y;
+    initial_pose_.position.z = transformStamped.transform.translation.z;
+    initial_pose_.orientation = transformStamped.transform.rotation;
+    if (!initial_pose_captured_) {
+      RCLCPP_INFO(logger_, "Initial pose recorded at (%.2f, %.2f)",
+                  initial_pose_.position.x, initial_pose_.position.y);
+    }
+    initial_pose_captured_ = true;
+    return true;
+  } catch (tf2::TransformException& ex) {
+    RCLCPP_WARN_THROTTLE(logger_, *this->get_clock(), 5000,
+                         "Waiting for initial pose transform from %s to %s: %s",
+                         map_frame.c_str(), robot_base_frame_.c_str(),
+                         ex.what());
+    return false;
+  }
+}
+
+void Explore::pollInitialPose()
+{
+  if (captureInitialPose() && initial_pose_timer_) {
+    initial_pose_timer_->cancel();
+    initial_pose_timer_.reset();
+  }
 }
 
 bool Explore::goalOnBlacklist(const geometry_msgs::msg::Point& goal)
@@ -355,11 +394,20 @@ bool Explore::goalOnBlacklist(const geometry_msgs::msg::Point& goal)
 }
 
 void Explore::reachedGoal(const NavigationGoalHandle::WrappedResult& result,
-                          const geometry_msgs::msg::Point& frontier_goal)
+                          const geometry_msgs::msg::Point& frontier_goal,
+                          uint64_t goal_id)
 {
+  if (goal_id != active_goal_id_.load(std::memory_order_relaxed)) {
+    return;
+  }
+
+  goal_active_.store(false, std::memory_order_relaxed);
+
   switch (result.code) {
     case rclcpp_action::ResultCode::SUCCEEDED:
       RCLCPP_DEBUG(logger_, "Goal was successful");
+      last_progress_ = this->now();
+      prev_distance_ = std::numeric_limits<double>::infinity();
       break;
     case rclcpp_action::ResultCode::ABORTED:
       RCLCPP_DEBUG(logger_, "Goal was aborted");
@@ -376,13 +424,6 @@ void Explore::reachedGoal(const NavigationGoalHandle::WrappedResult& result,
       RCLCPP_WARN(logger_, "Unknown result code from move base nav2");
       break;
   }
-  // find new goal immediately regardless of planning frequency.
-  // execute via timer to prevent dead lock in move_base_client (this is
-  // callback for sendGoal, which is called in makePlan). the timer must live
-  // until callback is executed.
-  // oneshot_ = relative_nh_.createTimer(
-  //     ros::Duration(0, 0), [this](const ros::TimerEvent&) { makePlan(); },
-  //     true);
 
   // Because of the 1-thread-executor nature of ros2 I think timer is not
   // needed.
@@ -397,6 +438,8 @@ void Explore::start()
 void Explore::stop(bool finished_exploring)
 {
   RCLCPP_INFO(logger_, "Exploration stopped.");
+  goal_active_.store(false, std::memory_order_relaxed);
+  active_goal_id_.store(0, std::memory_order_relaxed);
   move_base_client_->async_cancel_all_goals();
   exploring_timer_->cancel();
 

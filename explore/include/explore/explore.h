@@ -43,6 +43,7 @@
 #include <geometry_msgs/msg/pose_stamped.h>
 #include <tf2_ros/transform_listener.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <geometry_msgs/msg/point.hpp>
@@ -99,13 +100,16 @@ private:
       const std::vector<frontier_exploration::Frontier>& frontiers);
 
   bool goalOnBlacklist(const geometry_msgs::msg::Point& goal);
+  bool captureInitialPose();
+  void pollInitialPose();
 
   NavigationGoalHandle::SharedPtr navigation_goal_handle_;
   // void
   // goal_response_callback(std::shared_future<NavigationGoalHandle::SharedPtr>
   // future);
   void reachedGoal(const NavigationGoalHandle::WrappedResult& result,
-                   const geometry_msgs::msg::Point& frontier_goal);
+                   const geometry_msgs::msg::Point& frontier_goal,
+                   uint64_t goal_id);
 
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
       marker_array_publisher_;
@@ -140,6 +144,11 @@ private:
   bool return_to_init_;
   std::string robot_base_frame_;
   bool resuming_ = false;
+  bool initial_pose_captured_ = false;
+  rclcpp::TimerBase::SharedPtr initial_pose_timer_;
+  std::atomic<bool> goal_active_{false};
+  std::atomic<uint64_t> goal_id_counter_{0};
+  std::atomic<uint64_t> active_goal_id_{0};
 };
 }  // namespace explore
 
